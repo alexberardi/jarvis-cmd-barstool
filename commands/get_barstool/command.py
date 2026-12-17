@@ -50,6 +50,12 @@ from jarvis_command_sdk import (
     RequestInformation,
 )
 
+# Board tiles came with SDK 0.25.0; on an older node the command works and offers no tile.
+try:
+    from jarvis_command_sdk import BoardTile, ListTile, TileRow
+except ImportError:  # pragma: no cover - older SDK
+    BoardTile = ListTile = TileRow = None
+
 # Spoken word number → int. Only common small counts.
 _SPOKEN_NUMBERS: Dict[str, int] = {
     "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
@@ -178,6 +184,18 @@ def _categorize(slug: str) -> List[str]:
     return matches
 
 
+def _age(ts: float) -> str:
+    """'12m ago', '3h ago', '2d ago' for a Unix time; '' when unknown."""
+    if not ts:
+        return ""
+    mins = max(0, int(datetime.now(timezone.utc).timestamp() - ts) // 60)
+    if mins < 60:
+        return f"{mins}m ago" if mins else "just now"
+    if mins < 24 * 60:
+        return f"{mins // 60}h ago"
+    return f"{mins // (24 * 60)}d ago"
+
+
 class GetBarstoolCommand(IJarvisCommand):
 
     @property
@@ -276,6 +294,61 @@ class GetBarstoolCommand(IJarvisCommand):
                 expected_parameters={"category": cat},
             ))
         return examples
+
+    # ------------------------------------------------------------------
+    # Board tile
+    # ------------------------------------------------------------------
+
+    @property
+    def board_tiles(self) -> list:
+        if BoardTile is None:
+            return []
+        # The store's sample (SDK 0.26.0); an older SDK's BoardTile has no preview.
+        preview = {}
+        if "preview" in getattr(BoardTile, "__dataclass_fields__", {}):
+            preview["preview"] = ListTile(rows=[
+                TileRow("The Bills found a way again and I have stopped asking how", "Blog · 14m ago", "newspaper-variant"),
+                TileRow("Ranking every bad beat from last night's NBA slate", "Blog · 51m ago", "newspaper-variant"),
+                TileRow("This kid's half-court shot at the minor league game is a top 10 sports moment of the year", "Video · 2h ago", "play-circle-outline"),
+                TileRow("Five picks I'd bet my house on this weekend (I would not bet my house)", "Blog · 3h ago", "newspaper-variant"),
+                TileRow("The Bruins called up a goalie nobody has heard of and he stopped 41 shots", "Blog · 4h ago", "newspaper-variant"),
+            ], more=9)
+        return [
+            BoardTile(
+                id="headlines",
+                title="Barstool headlines",
+                shape="list",
+                description="The latest Barstool Sports posts, optionally for one sport",
+                params=[
+                    JarvisParameter(
+                        "sport", "string", required=False, default="all",
+                        description="Sport filter; 'all' for everything", enum_values=_CATEGORIES,
+                    ),
+                ],
+                refresh_seconds=900,
+                **preview,
+            ),
+        ]
+
+    def tile_data(self, tile_id: str, params: Dict[str, Any], request_info: RequestInformation):
+        """The "headlines" tile: the newest Barstool posts, filtered by sport."""
+        if tile_id != "headlines":
+            raise ValueError(f"Unknown tile {tile_id!r}")
+        sport = params.get("sport") or "all"
+        entries = self._fetch_latest_entries()
+        if not entries:
+            raise ValueError("No Barstool posts: the sitemap could not be read")
+        if sport != "all":
+            entries = [e for e in entries if sport in e["categories"]]
+        rows = [
+            TileRow(
+                e["title"],
+                " · ".join(x for x in (e["kind"].capitalize(), _age(self._lastmod_to_epoch(e["published"]))) if x),
+                "play-circle-outline" if e["kind"] == "video" else "newspaper-variant",
+            )
+            for e in entries
+        ]
+        return ListTile(rows=rows, empty=f"No recent Barstool posts tagged {sport}")
 
     # ------------------------------------------------------------------
     # Fast-path patterns — bypass the LLM for the stereotyped shapes.
